@@ -26,8 +26,10 @@ impl Default for RunLimits {
 
 /// Retries for model errors marked `retryable` (network failures, 429, 5xx).
 /// A request is only retried if it had not streamed any text yet.
+/// Engine overload errors retry until success, cancellation, or the run timeout.
 #[derive(Clone, Copy, Debug)]
 pub struct RetryPolicy {
+    /// Maximum retries for other errors; zero disables all retries.
     pub max_retries: u32,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
@@ -79,6 +81,9 @@ pub(crate) struct Handoff {
 #[derive(Clone)]
 pub struct Agent {
     pub(crate) task_backend: Option<Arc<dyn crate::TaskBackend>>,
+    pub(crate) select_tools: bool,
+    /// Host-supplied mid-run user input. `None` keeps the run closed to steering.
+    pub(crate) steer_source: Option<Arc<dyn crate::SteerSource>>,
     pub(crate) model: Arc<dyn Model>,
     pub(crate) tools: HashMap<String, Arc<dyn Tool>>,
     pub(crate) policy: Arc<dyn Policy>,
@@ -96,6 +101,8 @@ impl Agent {
     pub fn new(model: Arc<dyn Model>) -> Self {
         Self {
             task_backend: None,
+            select_tools: false,
+            steer_source: None,
             model,
             tools: HashMap::new(),
             policy: Arc::new(AllowAll),
@@ -112,6 +119,11 @@ impl Agent {
 
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    pub fn with_tool_selection(mut self) -> Self {
+        self.select_tools = true;
         self
     }
 
@@ -181,6 +193,12 @@ impl Agent {
 
     pub fn with_task_backend(mut self, backend: Arc<dyn crate::TaskBackend>) -> Self {
         self.task_backend = Some(backend);
+        self
+    }
+
+    /// Allow the host to inject additional user messages while this agent runs.
+    pub fn with_steer_source(mut self, steer_source: Arc<dyn crate::SteerSource>) -> Self {
+        self.steer_source = Some(steer_source);
         self
     }
 

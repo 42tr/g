@@ -21,6 +21,12 @@ impl ModelError {
             retryable: true,
         }
     }
+
+    pub(crate) fn is_engine_overloaded(&self) -> bool {
+        self.message
+            .to_ascii_lowercase()
+            .contains("engine is currently overloaded")
+    }
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]

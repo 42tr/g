@@ -1,7 +1,6 @@
 //! OpenAI Responses API adapter with a per-turn input budget, tool-argument
 //! validation and repair, and stall-safe streaming. Provider output items
 //! (including reasoning) stay intact when replaying tool calls.
-#[cfg(feature = "limits")]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +10,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use super::common::{OpenAIClient, encode_tool_arguments, encode_tool_result};
+use super::observer::{RequestObserver, RequestRecord};
 use crate::{
     Content, ImageSource, Message, Model, ModelError, ModelEvent, ModelEventSink, ModelRequest,
     ModelResponse, Role, ToolSpec, Usage,
@@ -46,16 +46,28 @@ struct ResponseDiagnostics<'a> {
     model: &'a str,
     request_id: uuid::Uuid,
     upstream_request_id: Option<String>,
+    record: Option<Box<dyn RequestRecord>>,
 }
 
 impl<'a> ResponseDiagnostics<'a> {
     fn new(model: &'a str) -> Self {
-        Self { model, request_id: uuid::Uuid::new_v4(), upstream_request_id: None }
+        Self { model, request_id: uuid::Uuid::new_v4(), upstream_request_id: None, record: None }
     }
 
     fn record_response(&mut self, response: &reqwest::Response) {
         self.upstream_request_id = response.headers().get("x-request-id")
             .and_then(|value| value.to_str().ok()).map(str::to_owned);
+        if let Some(record) = &mut self.record {
+            record.headers(response.status().as_u16(), self.upstream_request_id.as_deref());
+        }
+    }
+
+    fn output(&mut self, payload: &str) {
+        if let Some(record) = &mut self.record { record.output(payload); }
+    }
+
+    fn finish(&mut self, error: Option<&ModelError>) {
+        if let Some(record) = &mut self.record { record.finish(error.map(|error| error.message.as_str())); }
     }
 
     fn parse_json(&self, raw: &[u8], stage: &str) -> Result<Value, ModelError> {
@@ -103,6 +115,7 @@ pub struct OpenAIModel {
     client: OpenAIClient,
     context_budget: Option<usize>,
     reasoning_effort: Option<String>,
+    observer: Option<Arc<dyn RequestObserver>>,
     #[cfg(feature = "limits")]
     limits_pool: Option<sqlx::SqlitePool>,
 }
@@ -113,6 +126,7 @@ impl OpenAIModel {
             client: OpenAIClient::new(api_key.into(), model.into()),
             context_budget: None,
             reasoning_effort: None,
+            observer: None,
             #[cfg(feature = "limits")]
             limits_pool: None,
         }
@@ -123,6 +137,7 @@ impl OpenAIModel {
             client: OpenAIClient::from_env(DEFAULT_MODEL)?,
             context_budget: None,
             reasoning_effort: None,
+            observer: None,
             #[cfg(feature = "limits")]
             limits_pool: None,
         })
@@ -142,6 +157,11 @@ impl OpenAIModel {
     /// Replace the default HTTP client (30s connect timeout, 300s read timeout).
     pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
         self.client.set_http_client(client);
+        self
+    }
+
+    pub fn with_request_observer(mut self, observer: Arc<dyn RequestObserver>) -> Self {
+        self.observer = Some(observer);
         self
     }
 
@@ -213,6 +233,7 @@ impl OpenAIModel {
             // Keep normal streaming. Repaired candidates are buffered until the whole batch validates.
             let value = self.read_response(request.clone(), budget, sink.filter(|_| attempt == 0),
                 sink.is_some(), &mut diagnostics).await.map_err(|error| {
+                    diagnostics.finish(Some(&error));
                     tracing::warn!(model = %self.client.model, request_id = %diagnostics.request_id, elapsed_ms = started.elapsed().as_millis(), "model request failed");
                     // Never let the runtime start this repair cycle again with the original input.
                     if attempt == 0 { error } else { ModelError::new(format!("工具参数重新生成失败：{error}")) }
@@ -220,7 +241,12 @@ impl OpenAIModel {
             let request_usage = response_usage(&value);
             tracing::info!(model = %self.client.model, request_id = %diagnostics.request_id, upstream_request_id = ?diagnostics.upstream_request_id, regeneration = attempt, elapsed_ms = started.elapsed().as_millis(), ?request_usage, "model request completed");
             usage.add(request_usage);
-            match decode_response(&value, &diagnostics, &original.tools) {
+            let decoded = decode_response(&value, &diagnostics, &original.tools);
+            diagnostics.finish(match &decoded {
+                Ok(_) => None,
+                Err(ResponseError::Fatal(error) | ResponseError::Arguments { error, .. }) => Some(error),
+            });
+            match decoded {
                 Ok(mut response) => {
                     // A repair cycle asked for real calls. Prose, a fenced block or a
                     // Python-style literal is not a tool call: accepting it as the final
@@ -273,19 +299,29 @@ impl OpenAIModel {
         sink: Option<&dyn ModelEventSink>, stream: bool, diagnostics: &mut ResponseDiagnostics<'_>)
         -> Result<Value, ModelError> {
         let body = self.request_body(&request, stream, budget)?;
+        diagnostics.record = self.observer.as_ref().and_then(|observer|
+            observer.start(diagnostics.request_id, &self.client.model, &self.client.endpoint("/responses"), &body));
         // A total timeout on a streaming response would cut off long generations
         // mid-stream; those get a generous hang guard plus per-event idle checks.
         let timeout = if stream { STREAM_TOTAL_TIMEOUT } else { REQUEST_TIMEOUT };
         let response = if stream {
-            tokio::time::timeout(STREAM_EVENT_IDLE_TIMEOUT, self.client.post_timed("/responses", &body, timeout))
+            tokio::time::timeout(STREAM_EVENT_IDLE_TIMEOUT, self.client.post_response_timed("/responses", &body, timeout))
                 .await
                 .map_err(|_| ModelError::retryable("模型服务 120 秒未开始返回响应"))??
         } else {
-            self.client.post_timed("/responses", &body, timeout).await?
+            self.client.post_response_timed("/responses", &body, timeout).await?
         };
         diagnostics.record_response(&response);
+        if !response.status().is_success() {
+            let status = response.status();
+            tracing::warn!(%status, model=%self.client.model, "OpenAI API request failed");
+            let raw = response.text().await.map_err(|error| ModelError::retryable(error.to_string()))?;
+            diagnostics.output(&raw);
+            return Err(super::common::api_status_error(status, &raw));
+        }
         if !stream {
             let raw = response.bytes().await.map_err(|e| ModelError::new(e.to_string()))?;
+            diagnostics.output(&String::from_utf8_lossy(&raw));
             return diagnostics.parse_json(&raw, "response_body");
         }
         let mut events = response.bytes_stream().eventsource();
@@ -294,6 +330,7 @@ impl OpenAIModel {
             .map_err(|_| ModelError::retryable("模型流 120 秒没有新事件，连接已停滞"))?
         {
             let event = event.map_err(|e| ModelError::retryable(e.to_string()))?;
+            diagnostics.output(&event.data);
             if event.data == "[DONE]" { continue; }
             let value = diagnostics.parse_json(event.data.as_bytes(), "stream_event")?;
             match value["type"].as_str() {
@@ -303,7 +340,7 @@ impl OpenAIModel {
                     }
                 }
                 Some("response.completed" | "response.failed" | "response.incomplete") => return Ok(value["response"].clone()),
-                Some("error") => return Err(ModelError::new(value["error"]["message"].as_str()
+                Some("error") => return Err(response_error(value["error"]["message"].as_str()
                     .or(value["message"].as_str()).unwrap_or("模型流返回错误"))),
                 _ => {}
             }
@@ -509,10 +546,16 @@ fn prose_claim_repair_request(original: &ModelRequest, value: &Value) -> ModelRe
     ModelRequest::new(messages, original.tools.clone())
 }
 
+fn response_error(message: impl Into<String>) -> ModelError {
+    let mut error = ModelError::new(message);
+    error.retryable = error.is_engine_overloaded();
+    error
+}
+
 fn decode_response(value: &Value, diagnostics: &ResponseDiagnostics<'_>, tools: &[ToolSpec])
     -> Result<ModelResponse, ResponseError> {
     if value["status"] != "completed" {
-        return Err(ModelError::new(format!("模型响应未完成 ({})：{}", value["status"],
+        return Err(response_error(format!("模型响应未完成 ({})：{}", value["status"],
             value["error"]["message"].as_str().unwrap_or("输出上限、连接中断或上游失败"))).into());
     }
     let mut content = Vec::new();
@@ -973,8 +1016,14 @@ mod repair_tests {
                 }
                 if body["stream"] == true {
                     let text = reply["output"][0]["content"][0]["text"].as_str().unwrap_or_default();
-                    let events = [json!({"type":"response.output_text.delta","delta":text}),
-                        json!({"type":"response.completed","response":reply})].into_iter()
+                    let mut events = Vec::new();
+                    if !text.is_empty() {
+                        events.push(json!({"type":"response.output_text.delta","delta":text}));
+                    }
+                    events.push(if reply["type"] == "error" { reply.clone() } else {
+                        json!({"type":format!("response.{}", reply["status"].as_str().unwrap()),"response":reply})
+                    });
+                    let events = events.into_iter()
                         .map(|event| format!("data: {event}\n\n")).collect::<String>();
                     Response::builder().header("content-type", "text/event-stream").body(Body::from(events)).unwrap()
                 } else {
@@ -986,6 +1035,109 @@ mod repair_tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (OpenAIModel::new("fixture", "fixture").with_http_client(test_client()).with_base_url(url).with_context_budget(Some(20000)), requests, server)
+    }
+
+    const OVERLOAD_MESSAGE: &str = "The engine is currently overloaded, please try again later";
+
+    fn retrying_agent(model: OpenAIModel) -> crate::Agent {
+        crate::Agent::new(Arc::new(model)).with_retry_policy(crate::RetryPolicy {
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn overload_errors_retry_the_same_model_turn_and_recover() {
+        for failure in [
+            json!({"type":"error","message":OVERLOAD_MESSAGE}),
+            json!({"type":"error","error":{"message":OVERLOAD_MESSAGE}}),
+            json!({"status":"failed","error":{"message":OVERLOAD_MESSAGE}}),
+        ] {
+            let recovered = json!({"status":"completed","output":[
+                {"type":"message","content":[{"type":"output_text","text":"recovered"}]}
+            ]});
+            let mut replies = vec![failure; 8];
+            replies.push(recovered);
+            let (model, requests, server) = server(replies).await;
+            let output = crate::Runtime::new().run(&retrying_agent(model),
+                crate::RunRequest::new((*request().messages).clone())).await;
+            server.abort();
+            let output = output.unwrap();
+            assert_eq!(output.final_text, "recovered");
+            assert_eq!(output.turns, 1);
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 9);
+            assert!(requests.iter().all(|request| request == &requests[0]));
+            assert!(requests[8]["input"].as_array().unwrap().iter()
+                .any(|item| item["type"] == "function_call_output" && item["call_id"] == "already_done"));
+        }
+    }
+
+    #[tokio::test]
+    async fn overload_retries_do_not_change_other_errors_or_partial_output() {
+        for (failure, expected_requests) in [
+            (json!({"http_error":true}), 3),
+            (json!({"type":"error","message":"Invalid API key"}), 1),
+            (json!({"status":"failed","error":{"message":"Invalid API key"}}), 1),
+            (json!({"status":"failed","error":{"message":OVERLOAD_MESSAGE},"output":[
+                {"type":"message","content":[{"type":"output_text","text":"partial"}]}
+            ]}), 1),
+        ] {
+            let (model, requests, server) = server(vec![failure; 3]).await;
+            let error = retrying_agent(model).run("hello").await.unwrap_err();
+            server.abort();
+            assert!(matches!(error, crate::AgentError::Model(_)));
+            assert_eq!(requests.lock().unwrap().len(), expected_requests);
+        }
+    }
+
+    #[tokio::test]
+    async fn overload_during_non_streaming_generation_is_retryable() {
+        let (model, requests, server) = server(vec![
+            json!({"status":"failed","error":{"message":OVERLOAD_MESSAGE}}),
+        ]).await;
+        let error = model.generate(request()).await.unwrap_err();
+        server.abort();
+        assert!(error.retryable);
+        assert!(error.message.contains(OVERLOAD_MESSAGE));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn overload_retries_respect_explicitly_disabled_retry_policy() {
+        let (model, requests, server) = server(vec![json!({"type":"error","message":OVERLOAD_MESSAGE})]).await;
+        let error = retrying_agent(model).with_retry_policy(crate::RetryPolicy::none())
+            .run("hello").await.unwrap_err();
+        server.abort();
+        assert!(matches!(error, crate::AgentError::Model(_)));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_overload_retry_backoff() {
+        let (model, requests, server) = server(vec![json!({"type":"error","message":OVERLOAD_MESSAGE}); 6]).await;
+        let agent = retrying_agent(model);
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let mut events = crate::Runtime::new().stream_run(&agent,
+            crate::RunRequest::new(vec![Message::user("hello")]).with_cancellation_token(cancellation.clone()));
+        let mut retries = 0;
+        let error = loop {
+            match events.next().await.expect("run must finish with cancellation") {
+                Ok(crate::RunEvent::ModelRetry { attempt, backoff, .. }) => {
+                    retries += 1;
+                    assert_eq!(attempt, retries);
+                    assert_eq!(backoff, Duration::from_millis(if attempt == 1 { 1 } else { 2 }));
+                    if attempt == 6 { cancellation.cancel(); }
+                }
+                Err(error) => break error,
+                _ => {}
+            }
+        };
+        server.abort();
+        assert_eq!(retries, 6);
+        assert!(matches!(error, crate::AgentError::Cancelled));
+        assert_eq!(requests.lock().unwrap().len(), 6);
     }
 
     #[tokio::test]

@@ -333,3 +333,179 @@ async fn task_wrapper_cannot_bypass_original_tool_policy() {
     assert!(matches!(result, Err(AgentError::Policy(_))));
     assert_eq!(backend.submitted.load(Ordering::SeqCst), 0);
 }
+
+struct SelectingBackend {
+    inner: Arc<Backend>,
+    selections: Mutex<Vec<Option<String>>>,
+}
+
+#[async_trait]
+impl TaskBackend for SelectingBackend {
+    async fn select_tools(
+        &self,
+        _: &dyn Model,
+        _: &[Message],
+        tools: &[ToolSpec],
+        need: Option<&str>,
+    ) -> Option<(Vec<String>, Usage)> {
+        assert!(tools.iter().any(|tool| tool.name == "lookup"));
+        self.selections
+            .lock()
+            .unwrap()
+            .push(need.map(str::to_owned));
+        Some((
+            if need.is_some() {
+                vec!["lookup".into()]
+            } else {
+                vec![]
+            },
+            Usage {
+                input_tokens: 3,
+                output_tokens: 2,
+                ..Default::default()
+            },
+        ))
+    }
+
+    async fn submit(&self, tasks: Vec<TaskSubmission>) -> Result<Vec<String>, ToolError> {
+        self.inner.submit(tasks).await
+    }
+
+    async fn control(&self, operation: &str, arguments: Value) -> Result<Value, ToolError> {
+        self.inner.control(operation, arguments).await
+    }
+
+    async fn ready_to_finish(&self) -> Result<bool, ToolError> {
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn supplemental_tools_load_once_on_the_next_turn_and_charge_usage() {
+    let backend = Arc::new(SelectingBackend {
+        inner: backend(),
+        selections: Mutex::new(vec![]),
+    });
+    let mut first = call("unloaded", "lookup", json!({"id":1}));
+    first
+        .content
+        .extend(call("load", "request_tools", json!({"need":"look up record 1"})).content);
+    first
+        .content
+        .extend(call("premature", "lookup", json!({"id":1})).content);
+    first
+        .content
+        .extend(call("duplicate", "request_tools", json!({"need":"again"})).content);
+    let model = model(vec![
+        first,
+        call("loaded", "lookup", json!({"id":1})),
+        call("retired", "request_tools", json!({"need":"again"})),
+        Message::assistant("done"),
+    ]);
+    let output = Agent::new(model.clone())
+        .tool(Lookup)
+        .with_task_backend(backend.clone())
+        .with_tool_selection()
+        .run("work")
+        .await
+        .unwrap();
+    assert_eq!(
+        *backend.selections.lock().unwrap(),
+        [None, Some("look up record 1".into())]
+    );
+    assert_eq!(backend.inner.submitted.load(Ordering::SeqCst), 1);
+    assert_eq!(output.usage.input_tokens, 6);
+    assert_eq!(output.usage.output_tokens, 4);
+    let requests = model.requests.lock().unwrap();
+    assert!(!requests[0].tools.iter().any(|tool| tool.name == "lookup"));
+    assert!(
+        requests[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "request_tools")
+    );
+    assert!(requests[1].tools.iter().any(|tool| tool.name == "lookup"));
+    assert!(
+        !requests[1]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "request_tools")
+    );
+    for id in ["unloaded", "premature", "duplicate", "retired"] {
+        assert!(output.messages.iter().flat_map(|m| &m.content).any(|part|
+            matches!(part, Content::ToolResult { call_id, is_error: true, .. } if call_id == id)));
+    }
+}
+
+#[tokio::test]
+async fn task_output_replaces_retired_model_controls_without_panicking() {
+    let backend = backend();
+    backend.ready.store(true, Ordering::SeqCst);
+    let model = model(vec![
+        call("retired", "get_tasks", json!({"task_ids":["t0"]})),
+        call(
+            "output",
+            "task_output",
+            json!({"task_id":"t0","wait_secs":1}),
+        ),
+        Message::assistant("done"),
+    ]);
+    let output = Agent::new(model.clone())
+        .with_task_backend(backend.clone())
+        .run("work")
+        .await
+        .unwrap();
+    let requests = model.requests.lock().unwrap();
+    let names: Vec<_> = requests[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert!(names.contains(&"task_output"));
+    assert!(!names.contains(&"get_tasks"));
+    assert!(!names.contains(&"wait_tools"));
+    assert!(output.messages.iter().flat_map(|m| &m.content).any(|part|
+        matches!(part, Content::ToolResult { call_id, is_error: true, .. } if call_id == "retired")));
+    assert_eq!(backend.acknowledged.load(Ordering::SeqCst), 1);
+}
+
+struct SkillLookup;
+
+#[async_trait]
+impl Tool for SkillLookup {
+    fn spec(&self) -> ToolSpec {
+        Lookup.spec()
+    }
+    fn origin(&self) -> ToolOrigin {
+        ToolOrigin::Skills
+    }
+    async fn call(&self, _: ToolContext, _: Value) -> Result<Value, ToolError> {
+        Ok(json!({"snapshot":"current request"}))
+    }
+}
+
+#[tokio::test]
+async fn skill_tools_stay_inline_and_cannot_be_wrapped_as_durable_tasks() {
+    let backend = backend();
+    backend.ready.store(true, Ordering::SeqCst);
+    let model = model(vec![
+        call(
+            "wrapped",
+            "run_tools",
+            json!({"calls":[{"tool":"lookup","arguments":{"id":1},"title":"Read skill"}]}),
+        ),
+        call("inline", "lookup", json!({"id":1})),
+        Message::assistant("done"),
+    ]);
+    let output = Agent::new(model)
+        .tool(SkillLookup)
+        .with_task_backend(backend.clone())
+        .run("work")
+        .await
+        .unwrap();
+    assert_eq!(backend.submitted.load(Ordering::SeqCst), 0);
+    assert!(output.messages.iter().flat_map(|m| &m.content).any(|part|
+        matches!(part, Content::ToolResult { call_id, result, is_error: false } if call_id == "inline" && result["snapshot"] == "current request")));
+    assert!(output.messages.iter().flat_map(|m| &m.content).any(|part|
+        matches!(part, Content::ToolResult { call_id, is_error: true, .. } if call_id == "wrapped")));
+}

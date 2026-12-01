@@ -79,15 +79,15 @@ impl OpenAIClient {
         &self.base_url
     }
 
-    /// POST `body` with a request-level total timeout and fail unless success.
-    /// The timeout covers connection, headers and the whole body.
-    pub(crate) async fn post_timed(
-        &self,
-        path: &str,
-        body: &Value,
-        timeout: Duration,
+    pub(crate) fn endpoint(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url)
+    }
+
+    /// Return error responses too, so the host can archive their original bodies.
+    pub(crate) async fn post_response_timed(
+        &self, path: &str, body: &Value, timeout: Duration,
     ) -> Result<reqwest::Response, ModelError> {
-        let response = self
+        self
             .client
             .post(format!("{}{path}", self.base_url))
             .bearer_auth(&self.api_key)
@@ -95,17 +95,7 @@ impl OpenAIClient {
             .json(body)
             .send()
             .await
-            .map_err(|error| ModelError::retryable(error.to_string()))?;
-        let status = response.status();
-        if status.is_success() {
-            return Ok(response);
-        }
-        tracing::warn!(%status, model = %self.model, path, "OpenAI API request failed");
-        let body = response
-            .text()
-            .await
-            .map_err(|error| ModelError::retryable(error.to_string()))?;
-        Err(api_status_error(status, &body))
+            .map_err(|error| ModelError::retryable(error.to_string()))
     }
 
     /// POST `body` and fail with an API error unless the status is a success.
@@ -192,7 +182,7 @@ pub(crate) fn encode_tool_result(result: &Value, is_error: bool) -> Result<Strin
     encoded.map_err(|error| ModelError::new(format!("failed to serialize tool result: {error}")))
 }
 
-fn api_status_error(status: StatusCode, body: &str) -> ModelError {
+pub(crate) fn api_status_error(status: StatusCode, body: &str) -> ModelError {
     let message = serde_json::from_str::<ApiErrorEnvelope>(body)
         .ok()
         .map(|error| error.error.message)

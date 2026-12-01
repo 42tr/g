@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     future::Future,
     sync::{
         Arc,
@@ -179,18 +178,30 @@ impl Runtime {
         let prepared = self.prepare(agent, &request, mcp_tools).await?;
         // `RunContext` borrows the request, so move the input messages out first.
         let mut input = std::mem::take(&mut request.messages);
-        let tool_specs: Arc<[ToolSpec]> = prepared.agent.tool_specs().into();
-        let run = RunContext {
+        let mut usage = Usage::default();
+        let mut available = prepared.agent.tool_specs();
+        let mut deferred = Vec::new();
+        if let Some(backend) = prepared.agent.task_backend.as_ref().filter(|_| prepared.agent.select_tools) {
+            if let Some((selected, selection_usage)) = backend
+                .select_tools(prepared.agent.model.as_ref(), &input, &available, None)
+                .await
+            {
+                (available, deferred) = available.into_iter().partition(|spec| {
+                    !prepared.agent.tools.contains_key(&spec.name) || selected.contains(&spec.name)
+                });
+                usage.add(selection_usage);
+            }
+        }
+        if !deferred.is_empty() {
+            available.push(crate::task::request_tools_spec());
+        }
+        let mut run = RunContext {
             runtime: self,
             agent: &prepared.agent,
             run_id: Uuid::new_v4(),
             request: &request,
-            spec_index: tool_specs
-                .iter()
-                .enumerate()
-                .map(|(index, spec)| (spec.name.clone(), index))
-                .collect(),
-            tool_specs: tool_specs.clone(),
+            tool_specs: available.into(),
+            deferred,
             mcp_tools: prepared.mcp_tools.clone(),
         };
 
@@ -206,7 +217,6 @@ impl Runtime {
         let agent = run.agent;
         history.append(&mut input);
         let mut history = Arc::new(history);
-        let mut usage = Usage::default();
         let mut tool_calls = 0;
 
         tracing::info!(%run_id, "agent run started");
@@ -215,10 +225,23 @@ impl Runtime {
         let mut turn = 0usize;
         loop {
             turn = turn.saturating_add(1);
+            // Steering drain point 1. History ends with the previous iteration's
+            // tool results here, so a user message cannot orphan an assistant
+            // `tool_calls` message. Turn 1 is skipped so the caller's own prompt
+            // is sampled before any queued steering is folded in.
+            if turn > 1 {
+                if let Some(steer) = &agent.steer_source {
+                    let injected = steer.take_pending().await;
+                    if !injected.is_empty() {
+                        tracing::debug!(%run_id, turn, injected = injected.len(), "steering the run");
+                        Arc::make_mut(&mut history).extend(injected);
+                    }
+                }
+            }
             tracing::debug!(%run_id, turn, "requesting model response");
             run.emit(RunEvent::ModelStarted { run_id, turn }).await;
             let response = run
-                .call_model(turn, ModelRequest::new(history.clone(), tool_specs.clone()))
+                .call_model(turn, ModelRequest::new(history.clone(), run.tool_specs.clone()))
                 .await?;
             if response.message.role != Role::Assistant {
                 return Err(AgentError::InvalidModelResponse(response.message.role));
@@ -239,6 +262,17 @@ impl Runtime {
             messages.push(response.message);
 
             if calls.is_empty() {
+                // Steering drain point 2. Pending user input keeps the run alive
+                // even though the model produced a terminal answer, and it
+                // outranks the task-completion blockers checked below.
+                if let Some(steer) = &agent.steer_source {
+                    let injected = steer.take_pending().await;
+                    if !injected.is_empty() {
+                        tracing::debug!(%run_id, turn, injected = injected.len(), "continuing for steered input");
+                        messages.extend(injected);
+                        continue;
+                    }
+                }
                 if let Some(backend) = &agent.task_backend {
                     if !backend
                         .ready_to_finish()
@@ -250,7 +284,7 @@ impl Runtime {
                             .await
                             .map_err(|e| crate::extensions::invalid(&e.message))?;
                         messages.push(Message::system(format!(
-                            "Tasks remain attached or required results have not been received. Handle only these blockers using their exact task_ids: wait_tools/get_tasks to receive results, detach_tools for authorized background work, or cancel_tools for unnecessary attached tasks. Preserve already detached sessions needed for user confirmation; do not clean up unrelated historical tasks. If has_more is true, handle this batch then inspect remaining blockers. Your preceding text is a progress update, not a final reply. Completion blockers: {blockers}"
+                            "Tasks remain attached or required results have not been received. Use task_output with the exact task_id to receive each required result, detach_tools for authorized background work, or cancel_tools for unnecessary attached tasks. Preserve already detached sessions needed for user confirmation. The runtime will surface any remaining blockers after these results are received. Your preceding text is a progress update, not a final reply. Completion blockers: {blockers}"
                         )));
                         continue;
                     }
@@ -356,7 +390,7 @@ struct RunContext<'a> {
     run_id: Uuid,
     request: &'a RunRequest,
     tool_specs: Arc<[ToolSpec]>,
-    spec_index: HashMap<String, usize>,
+    deferred: Vec<ToolSpec>,
     mcp_tools: McpTools,
 }
 
@@ -373,9 +407,7 @@ impl RunContext<'_> {
     }
 
     fn spec(&self, name: &str) -> Option<&ToolSpec> {
-        self.spec_index
-            .get(name)
-            .map(|&index| &self.tool_specs[index])
+        self.tool_specs.iter().find(|spec| spec.name == name)
     }
 
     fn is_parallel_tool(&self, name: &str) -> bool {
@@ -478,10 +510,11 @@ impl RunContext<'_> {
                 Ok(response) => return Ok(response),
                 Err(error)
                     if error.retryable
-                        && attempt < retry.max_retries
+                        && retry.max_retries > 0
+                        && (error.is_engine_overloaded() || attempt < retry.max_retries)
                         && !sink.emitted.load(Ordering::Relaxed) =>
                 {
-                    attempt += 1;
+                    attempt = attempt.saturating_add(1);
                     let backoff = retry.backoff(attempt);
                     tracing::warn!(
                         run_id = %self.run_id,
@@ -509,15 +542,34 @@ impl RunContext<'_> {
     /// Execute one turn's calls in order. Consecutive `parallel_safe` tools run
     /// concurrently; results are appended in call order.
     async fn execute_calls(
-        &self,
+        &mut self,
         calls: Vec<ToolCall>,
         usage: &mut Usage,
         messages: &mut Vec<Message>,
     ) -> Result<(), AgentError> {
         let mut calls = calls.into_iter().peekable();
+        let mut supplement = None;
         while let Some(call) = calls.next() {
             if self.request.cancellation_token.is_cancelled() {
                 return Err(AgentError::Cancelled);
+            }
+            if call.name == crate::task::REQUEST_TOOLS && self.agent.task_backend.is_some() {
+                let result = if supplement.is_some() {
+                    Err(crate::ToolError::new("Additional tools can only be requested once per run."))
+                } else {
+                    self.select_additional_tools(&call, messages, usage).await?
+                };
+                let (value, is_error) = match result {
+                    Ok(added) => {
+                        let value = json!({"added": added.iter().map(|tool| &tool.name).collect::<Vec<_>>(),
+                            "hint": "Continue with the next response. If no matching tool was loaded, explain which capability is unavailable."});
+                        supplement = Some(added);
+                        (value, false)
+                    }
+                    Err(error) => (json!({"error":error.message}), true),
+                };
+                self.emit_tool_result(&call, value, is_error, messages).await;
+                continue;
             }
             if self.agent.task_backend.is_some() && crate::task::is_task_control(&call.name) {
                 let output = self.execute_task_control(&call).await?;
@@ -542,23 +594,34 @@ impl RunContext<'_> {
                 self.execute_handoff(child, call, usage, messages).await?;
                 continue;
             }
-            let Some(tool) = self.agent.tools.get(&call.name) else {
+            let Some(tool) = self.agent.tools.get(&call.name).filter(|_| self.spec(&call.name).is_some()) else {
                 tracing::warn!(
                     run_id = %self.run_id,
                     call_id = %call.id,
                     tool = %call.name,
                     "model requested unknown tool"
                 );
-                let result = json!({ "error": format!("unknown tool: {}", call.name) });
+                let result = if self.deferred.iter().any(|spec| spec.name == call.name) {
+                    json!({"error": "This tool is not loaded. Request the missing capability if request_tools is available, then wait for the next response's tool list."})
+                } else {
+                    json!({"error":format!("unknown tool: {}", call.name)})
+                };
                 self.emit_tool_result(&call, result, true, messages).await;
                 continue;
             };
+            // Skill tools read the current request's in-memory snapshot.
             if self.agent.task_backend.is_some() {
+                if tool.origin() == ToolOrigin::Skills {
+                    self.execute_tools(vec![(call, tool.clone())], messages).await?;
+                    continue;
+                }
                 let mut batch = vec![(call, tool.clone())];
                 while let Some(next) = calls.next_if(|next| {
                     !crate::task::is_task_control(&next.name)
                         && self.agent.handoff_by_tool_name(&next.name).is_none()
-                        && self.agent.tools.contains_key(&next.name)
+                        && self.agent.tools.get(&next.name)
+                            .is_some_and(|tool| tool.origin() != ToolOrigin::Skills)
+                        && self.spec(&next.name).is_some()
                 }) {
                     let tool = self.agent.tools[&next.name].clone();
                     batch.push((next, tool));
@@ -576,7 +639,35 @@ impl RunContext<'_> {
             }
             self.execute_tools(batch, messages).await?;
         }
+        if let Some(added) = supplement {
+            // Calls in this response were generated using the old schemas.
+            let mut specs: Vec<_> = self.tool_specs.iter().filter(|spec| spec.name != crate::task::REQUEST_TOOLS).cloned().collect();
+            specs.extend(added);
+            self.tool_specs = specs.into();
+            self.deferred.clear();
+        }
         Ok(())
+    }
+
+    async fn select_additional_tools(
+        &self, call: &ToolCall, messages: &[Message], usage: &mut Usage,
+    ) -> Result<Result<Vec<ToolSpec>, crate::ToolError>, AgentError> {
+        let Some(spec) = self.spec(crate::task::REQUEST_TOOLS) else {
+            return Ok(Err(crate::ToolError::new("No additional tool selection is available for this run.")));
+        };
+        if let Some(result) = self.authorize(spec, &call.arguments, &ToolOrigin::Local).await? {
+            return Ok(Err(crate::ToolError::new(result.to_string())));
+        }
+        if let Err(error) = validate_tool_arguments(spec, &call.arguments) {
+            return Ok(Err(error));
+        }
+        let need = call.arguments["need"].as_str().expect("validated need");
+        let backend = self.agent.task_backend.as_ref().expect("task backend");
+        let (selected, selection_usage) = backend.select_tools(
+            self.agent.model.as_ref(), messages, &self.deferred, Some(need),
+        ).await.unwrap_or_default();
+        usage.add(selection_usage);
+        Ok(Ok(self.deferred.iter().filter(|spec| selected.contains(&spec.name)).cloned().collect()))
     }
 
     async fn execute_task_control(
@@ -588,8 +679,12 @@ impl RunContext<'_> {
         let spec = if call.name == "run_tools" {
             legacy_spec = crate::task::legacy_run_tools_spec();
             &legacy_spec
+        } else if let Some(spec) = self.spec(&call.name) {
+            spec
         } else {
-            self.spec(&call.name).expect("task control spec")
+            return Ok(Err(crate::ToolError::new(format!(
+                "Tool {} is retired. Use task_output with an existing task_id.", call.name
+            ))));
         };
         if let Some(result) = self
             .authorize(spec, &call.arguments, &ToolOrigin::Local)
@@ -597,14 +692,7 @@ impl RunContext<'_> {
         {
             return Ok(Err(crate::ToolError::new(result.to_string())));
         }
-        let validate = |spec: &ToolSpec, args: &Value| -> Result<(), crate::ToolError> {
-            let validator = jsonschema::validator_for(&spec.input_schema)
-                .map_err(|e| crate::ToolError::new(e.to_string()))?;
-            validator
-                .validate(args)
-                .map_err(|e| crate::ToolError::new(e.to_string()))
-        };
-        if let Err(e) = validate(spec, &call.arguments) {
+        if let Err(e) = validate_tool_arguments(spec, &call.arguments) {
             return Ok(Err(e));
         }
         if call.name != "run_tools" {
@@ -634,13 +722,18 @@ impl RunContext<'_> {
                     request.tool
                 ))));
             };
+            if tool.origin() == ToolOrigin::Skills {
+                return Ok(Err(crate::ToolError::new("Call skill tools directly in the current run")));
+            }
             if crate::task::is_task_control(&request.tool) {
                 return Ok(Err(crate::ToolError::new(
                     "Recursive task controls are forbidden",
                 )));
             }
-            let spec = self.spec(&request.tool).expect("registered tool");
-            if let Err(e) = validate(spec, &request.arguments) {
+            let Some(spec) = self.spec(&request.tool) else {
+                return Ok(Err(crate::ToolError::new(format!("Task tool {} is not loaded", request.tool))));
+            };
+            if let Err(e) = validate_tool_arguments(spec, &request.arguments) {
                 return Ok(Err(e));
             }
             if let Some(result) = self
@@ -726,7 +819,7 @@ impl RunContext<'_> {
                 .collect();
             match backend.submit(submissions).await {
                 Ok(ids) => {
-                    // shortcut: direct calls wait 30s; use wait_tools for longer tasks.
+                    // The runtime collects this batch before asking the model for its next step.
                     let snapshot = backend
                         .control(
                             "wait_tools",
@@ -1017,6 +1110,12 @@ fn denied(mode: PolicyDenial, error: PolicyError) -> Result<Option<Value>, Agent
             "error": { "code": "policy_denied", "message": error.message }
         }))),
     }
+}
+
+fn validate_tool_arguments(spec: &ToolSpec, arguments: &Value) -> Result<(), crate::ToolError> {
+    let validator = jsonschema::validator_for(&spec.input_schema)
+        .map_err(|error| crate::ToolError::new(error.to_string()))?;
+    validator.validate(arguments).map_err(|error| crate::ToolError::new(error.to_string()))
 }
 
 struct RuntimeModelEventSink {

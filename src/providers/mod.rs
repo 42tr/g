@@ -5,6 +5,7 @@ use crate::{Model, ModelError};
 mod common;
 pub mod openai;
 pub mod openai_chat;
+pub mod observer;
 
 /// Create an OpenAI-compatible model provider from environment variables.
 ///

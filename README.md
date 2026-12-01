@@ -11,6 +11,9 @@
 - 支持工具调用、错误回传和调用前授权策略
 - 支持将任务 handoff 给具名子 Agent
 - 支持文本增量及运行生命周期事件
+- 通过 `SteerSource` 接收运行中追加的用户输入
+- 宿主任务后端支持按需工具筛选、一次补选及统一的 `task_output` 查询
+- Responses 请求可通过 `RequestObserver` 记录实际请求、响应、修复和重试
 - 支持 URL、data URL 和 OpenAI file ID 形式的图像输入
 - 支持最大工具调用数、超时和主动取消
 - 通过 `Model`、`Tool`、`Policy` 和 `EventSink` trait 扩展运行时
@@ -69,7 +72,7 @@ tokio = { version = "1", features = ["macros", "rt"] }
 
 ```toml
 [dependencies]
-glow-agent = "0.3.5"
+glow-agent = "0.3.6"
 ```
 
 本仓库包含 `glow-agent` 运行时和 `glow-agent-macros` 过程宏两个包。
@@ -81,7 +84,7 @@ glow-agent = "0.3.5"
 
 ```toml
 [dependencies]
-g = { package = "glow-agent", version = "0.3.5" }
+g = { package = "glow-agent", version = "0.3.6" }
 ```
 
 Git 依赖或本地 `path` 依赖同样可以保留 `g` 别名，但也需要指定
@@ -247,9 +250,19 @@ let agent = Agent::new(model).with_limits(RunLimits {
 });
 ```
 
-标记为 retryable 的模型错误（网络错误、429、5xx）默认以指数退避重试 2 次；已经输出过文本的请求不会重试。可以通过 `with_retry_policy(RetryPolicy { .. })` 调整，或使用 `RetryPolicy::none()` 关闭。OpenAI provider 默认的 HTTP 连接超时为 30 秒、读取间隔超时为 300 秒，可以用 `with_http_client` 替换客户端。
+标记为 retryable 的模型错误（网络错误、429、5xx）默认以指数退避重试 2 次。包含 `engine is currently overloaded` 的可重试错误不受次数上限限制，默认从 500 毫秒退避到最多 8 秒，直到成功、取消或运行超时；Responses 流错误与失败响应也识别该过载消息。已经输出过文本的请求不会重试。可以通过 `with_retry_policy(RetryPolicy { .. })` 调整，或使用 `RetryPolicy::none()` 关闭。OpenAI provider 默认的 HTTP 连接超时为 30 秒、读取间隔超时为 300 秒，可以用 `with_http_client` 替换客户端。
 
 如需主动取消，使用 `Runtime::run` 和带 `CancellationToken` 的 `RunRequest`。丢弃 `stream_run` 返回的事件流后，运行也会在下一次发送事件时收到取消信号。
+
+## 运行中输入、任务与请求记录
+
+实现 `SteerSource::take_pending`，通过 `Agent::with_steer_source` 接入宿主输入队列。运行时先处理原始提示，再在工具结果之后或准备结束时读取追加消息；有新输入就继续运行。队列应立即返回当前消息，不要等待用户输入。
+
+实现 `TaskBackend` 可由宿主管理持久任务。模型直接调用注册工具；未完成时通过 `task_output` 的 `task_id` 和 `wait_secs` 继续等待，或用 `json_pointer`、`offset`、`limit` 分页读取已保存结果。`detach_tools` 和 `cancel_tools` 管理后台任务。模型可见的 `wait_tools` / `get_tasks` 已由 `task_output` 替代；后端仍需支持运行时内部的 `wait_tools` 操作。
+
+`Agent::with_tool_selection` 启用 `TaskBackend::select_tools`：首次选择返回工具名和用量，默认实现返回 `None` 保留全部工具。存在未加载工具时，模型可调用一次 `request_tools` 描述缺失能力，补选结果从下一次模型响应开始可用。未加载的工具不可执行。请求作用域的 Skill 工具始终在当前运行中执行，不提交为持久任务。
+
+`OpenAIModel::with_request_observer` 接受 `providers::observer::RequestObserver`。每次实际 HTTP 请求（含重试和参数修复）创建一个 `RequestRecord`，接收状态码、上游请求 ID、原始 JSON 或流事件及最终错误。认证头不会传入观察器；宿主负责保存和结束被取消请求的记录。
 
 ## 示例
 
@@ -283,8 +296,8 @@ cargo clippy --workspace --all-targets
 
 ## 发布
 
-两个包保持相同版本号，运行时通过精确版本依赖配套宏包。发布前在两个
-`Cargo.toml` 中更新版本号和宏依赖版本，并运行测试：
+运行时与宏包独立维护版本，运行时通过精确版本依赖配套宏包。此次仅发布
+`glow-agent` 0.3.6，继续使用已发布的 `glow-agent-macros` 0.1.0。发布前运行测试：
 
 ```bash
 cargo fmt --all --check
@@ -293,21 +306,20 @@ cargo clippy --workspace --all-targets --all-features --locked
 ```
 
 使用支持 workspace 发布的 Cargo；本次验证工具链为 Cargo 1.97.1。
-脚本默认只做打包和编译预检，不上传，Cargo 会按依赖顺序处理两个包：
+仅发布运行时时先做打包和编译预检，不上传：
 
 ```bash
-sh scripts/publish.sh
-# 审阅尚未提交的本地改动时
-sh scripts/publish.sh --allow-dirty
+cargo publish -p glow-agent --dry-run --all-features --locked --registry crates-io
+# 审阅尚未提交的本地改动时可加 --allow-dirty
 ```
 
 确认预检通过、发布改动已提交，并配置好 crates.io 发布凭据后，显式执行：
 
 ```bash
-sh scripts/publish.sh --publish
+cargo publish -p glow-agent --all-features --locked --registry crates-io
 ```
 
-脚本指定 `--registry crates-io`，避免本地下载镜像影响发布目标。
+发布指定 `--registry crates-io`，避免本地下载镜像影响发布目标。`scripts/publish.sh` 用于需要同时发布两个包的情况。
 
 首次同时预检两个尚未发布的包时，配置了 `source.crates-io.replace-with`
 的下载镜像可能使 Cargo 无法找到刚打包的宏包。此时使用独立 Cargo

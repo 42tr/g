@@ -17,9 +17,11 @@ pub mod providers;
 mod runtime;
 #[cfg(feature = "skills")]
 pub mod skills;
+mod steer;
 mod task;
 mod tool_arguments;
 mod tool;
+pub use steer::SteerSource;
 pub use task::{TASK_INSTRUCTION, TaskBackend, TaskCall, TaskSubmission};
 
 pub use agent::{Agent, PolicyDenial, RetryPolicy, RunLimits};

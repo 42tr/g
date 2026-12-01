@@ -1,13 +1,13 @@
 //! Host-owned tasks can outlive a model turn or a run. The host is responsible
 //! for persistence, independent cancellation, resource limits and recovery.
-use crate::{Tool, ToolBehavior, ToolError, ToolSpec};
+use crate::{Message, Model, Tool, ToolBehavior, ToolError, ToolSpec, Usage};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
-pub const TASK_INSTRUCTION: &str = "\nTask execution: call the registered tool directly with its typed arguments. Independent tool calls in one response may run concurrently. Results can contain pending task IDs; use wait_tools to receive results, and get_tasks with specific task_ids when progress or output is needed. Do not reread completed history unless it is relevant to the user's request. Never claim a pending task succeeded. Before finishing, receive required results and detach or cancel remaining attached tasks. command runs noninteractive CLI programs. Do not repeatedly poll without waiting. Parent task IDs denote actual subtasks, not mere dependencies.\n";
+pub const TASK_INSTRUCTION: &str = "\nTask execution: call the registered tools directly with typed arguments. Call independent tools in the same response. The runtime returns each result automatically, or a task_id if execution is still pending. Use task_output with that exact ID and a positive wait_secs when you need a pending result. Use task_output without waiting for a status check. Read saved results only when relevant. Never claim a pending task succeeded or resubmit it to obtain its result. Before finishing, receive required results and detach or cancel remaining attached tasks. command runs noninteractive CLI programs. Parent task IDs denote actual subtasks, not mere dependencies.\n";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +35,18 @@ pub struct TaskSubmission {
 
 #[async_trait]
 pub trait TaskBackend: Send + Sync {
+    /// Select tools from the supplied candidates. On the initial pass, None keeps
+    /// all tools. A supplemental pass supplies only unloaded candidates and a need.
+    async fn select_tools(
+        &self,
+        _model: &dyn Model,
+        _messages: &[Message],
+        _tools: &[ToolSpec],
+        _need: Option<&str>,
+    ) -> Option<(Vec<String>, Usage)> {
+        None
+    }
+
     /// Bind a child agent's explicitly configured backend to a handoff. Hosts
     /// can use the stable call ID to isolate task ownership and recovery. A
     /// backend is never inherited by children that did not configure one.
@@ -58,27 +70,39 @@ pub trait TaskBackend: Send + Sync {
 pub fn is_task_control(name: &str) -> bool {
     matches!(
         name,
-        "run_tools" | "wait_tools" | "get_tasks" | "detach_tools" | "cancel_tools"
+        "task_output" | "detach_tools" | "cancel_tools"
+            | REQUEST_TOOLS | "run_tools" | "wait_tools" | "get_tasks" | "read_task_result"
     )
+}
+
+pub(crate) const REQUEST_TOOLS: &str = "request_tools";
+
+pub(crate) fn request_tools_spec() -> ToolSpec {
+    ToolSpec {
+        name: REQUEST_TOOLS.into(),
+        description: "Request an additional tool once when a needed capability is missing, including after a new user instruction. Describe the missing capability. Any selected tools are callable starting in the next response. This call only loads tool definitions.".into(),
+        input_schema: json!({"type":"object","properties":{
+            "need":{"type":"string","minLength":1,"maxLength":500,"pattern":"\\S"}
+        },"required":["need"],"additionalProperties":false}),
+        behavior: ToolBehavior { read_only: true, idempotent: true, parallel_safe: false },
+    }
 }
 
 pub(crate) fn task_specs() -> Vec<ToolSpec> {
     let ids = json!({"type":"array","items":{"type":"string"},"maxItems":64});
-    let wait = json!({"type":"integer","minimum":0,"maximum":604800});
     [
-        ("wait_tools", "Receive task results; waiting does not cancel tasks. Defaults to any result, 30 seconds.", json!({"type":"object","properties":{
-            "task_ids":ids,"yield_when":{"type":"string","enum":["any","all"]},"wait_timeout_secs":wait
-        },"required":["task_ids"],"additionalProperties":false})),
-        ("get_tasks", "Read bounded task status/results. Prefer specific task_ids to inspect output. Without IDs, return a paged overview of active tasks, this reply's unreceived results and unacknowledged unknown tasks; completed history is excluded. Use include_history only for a relevant historical lookup, with next_offset for pagination. Default limit 32, maximum 64. Output/result previews may be truncated; consult task details or saved result files for longer content.", json!({"type":"object","properties":{
-            "task_ids":ids,"include_history":{"type":"boolean","default":false},
-            "include_output":{"type":"boolean","description":"Include recent output previews. Defaults to true with task_ids; false for overview queries, except required unreceived results."},
-            "limit":{"type":"integer","minimum":1,"maximum":64,"default":32},
-            "offset":{"type":"integer","minimum":0,"description":"Pagination offset for historical lookups. For attention queries repeat without offset after receiving results."}
-        },"additionalProperties":false})),
+        ("task_output", "Continue an existing task by its exact task_id. Returns current status, recent output and a result preview. Set wait_secs when the next step needs a pending result. If the result has a read_result hint, use its json_pointer to read the saved field, with next_offset to continue an array. This does not rerun or cancel the task.", json!({"type":"object","properties":{
+            "task_id":{"type":"string","minLength":1},
+            "wait_secs":{"type":"integer","minimum":0,"maximum":30,"default":0},
+            "json_pointer":{"type":"string","description":"Field in the saved result, or an empty string for its root"},
+            "offset":{"type":"integer","minimum":0,"default":0},
+            "limit":{"type":"integer","minimum":1,"maximum":128,"default":32}
+        },"required":["task_id"],"additionalProperties":false})),
         ("detach_tools", "Allow selected tasks to continue after this reply finishes or is stopped.", json!({"type":"object","properties":{"task_ids":ids},"required":["task_ids"],"additionalProperties":false})),
         ("cancel_tools", "Cancel selected tasks and their descendants. Cancellation does not undo side effects.", json!({"type":"object","properties":{"task_ids":ids,"reason":{"type":"string"}},"required":["task_ids"],"additionalProperties":false})),
     ].into_iter().map(|(name, description, input_schema)| ToolSpec {
-        name:name.into(), description:description.into(), input_schema, behavior:ToolBehavior::default(),
+        name:name.into(), description:description.into(), input_schema,
+        behavior:if name == "task_output" { ToolBehavior { read_only: true, idempotent: true, parallel_safe: false } } else { ToolBehavior::default() },
     }).collect()
 }
 
