@@ -19,6 +19,8 @@ const SUMMARY_INSTRUCTION: &str = "你负责压缩任务上下文，不执行任
 必须区分已完成、尝试过和未验证，避免重复有副作用的操作；不得编造事实或授权。\
 合并已有摘要和新增记录，只输出简洁的任务摘要。";
 
+const SUMMARY_TARGET_BYTES: usize = 8192;
+
 const SUMMARY_LABEL: &str =
     "[任务上下文摘要：工具过程已归纳，细节可重新查询；继续执行前检查未完成任务的当前状态。]\n";
 
@@ -108,14 +110,14 @@ impl ContextModel {
         let mut usage = Usage::default();
         let mut compacted = false;
         if force || history_cost > available * 3 / 4 {
-            let target = (available / 2).min(8192);
-            if target < 128 {
+            let summary_limit = available / 2;
+            if summary_limit < 128 {
                 return Err(ModelError::new(
                     "上下文预算不足以容纳任务摘要，请提高 ASSISTANT_CONTEXT_TOKENS",
                 ));
             }
             let summary = self
-                .summarize(&request.messages, target, &mut usage, budget)
+                .summarize(&request.messages, summary_limit, &mut usage, budget)
                 .await?;
             // Keep the current user request verbatim, with the summary before it.
             // No function_call/function_call_output survives the compacted batch.
@@ -152,10 +154,11 @@ impl ContextModel {
     async fn summarize(
         &self,
         messages: &[Message],
-        target: usize,
+        summary_limit: usize,
         usage: &mut Usage,
         budget: usize,
     ) -> Result<String, ModelError> {
+        let target = summary_limit.min(SUMMARY_TARGET_BYTES);
         let instruction = Message::system(format!(
             "{SUMMARY_INSTRUCTION}\n摘要最多 {target} 个 UTF-8 字节。"
         ));
@@ -235,7 +238,7 @@ impl ContextModel {
                                 &instruction,
                                 &summary,
                                 std::mem::take(&mut batch),
-                                target,
+                                summary_limit,
                                 usage,
                                 budget,
                             )
@@ -247,7 +250,7 @@ impl ContextModel {
         }
         if !batch.is_empty() {
             summary = self
-                .summarize_batch(&instruction, &summary, batch, target, usage, budget)
+                .summarize_batch(&instruction, &summary, batch, summary_limit, usage, budget)
                 .await?;
         }
         if summary.is_empty() {
@@ -261,7 +264,7 @@ impl ContextModel {
         instruction: &Message,
         previous: &str,
         parts: Vec<Content>,
-        target: usize,
+        summary_limit: usize,
         usage: &mut Usage,
         budget: usize,
     ) -> Result<String, ModelError> {
@@ -273,6 +276,7 @@ impl ContextModel {
             ],
             vec![],
         );
+        let retry_target = summary_limit.min(SUMMARY_TARGET_BYTES) / 2;
         for _ in 0..3 {
             let response = self
                 .inner
@@ -291,22 +295,34 @@ impl ContextModel {
             if text.is_empty() {
                 return Err(ModelError::new("摘要模型未返回文本，未继续执行"));
             }
-            if text.len() <= target {
+            // The preferred size keeps summaries concise. Leave half of the
+            // available input budget free for future turns even on oversized answers.
+            if text.len() <= summary_limit {
+                if text.len() > SUMMARY_TARGET_BYTES {
+                    tracing::info!(
+                        bytes = text.len(),
+                        summary_limit,
+                        "agent context summary exceeded preferred length"
+                    );
+                }
                 return Ok(text);
             }
             request = ModelRequest::new(
                 vec![
                     instruction.clone(),
                     Message::user(format!(
-                "请进一步归纳以下摘要，严格控制在 {target} 个 UTF-8 字节以内，不增加事实：\n{text}"
-            )),
+                        "请把以下摘要压缩为简短要点，严格控制在 {retry_target} 个 UTF-8 字节以内，不增加事实：\n{text}"
+                    )),
                 ],
                 vec![],
             );
+            if request_cost(&request)? > budget {
+                break;
+            }
         }
-        Err(ModelError::new(
-            "模型生成的摘要仍超出预算，未截断内容，请提高 ASSISTANT_CONTEXT_TOKENS",
-        ))
+        Err(ModelError::new(format!(
+            "模型生成的摘要超过可用输入预算（摘要上限 {summary_limit} 字节）"
+        )))
     }
 }
 
@@ -346,6 +362,7 @@ mod tests {
     struct Fixture {
         requests: std::sync::Mutex<Vec<ModelRequest>>,
         fail_summary: bool,
+        summary: Option<String>,
     }
 
     #[async_trait]
@@ -360,7 +377,9 @@ mod tests {
             }
             Ok(ModelResponse {
                 message: Message::assistant(if summarizing {
-                    "已检查目录，任务 task-1 正在运行，需要继续查询。"
+                    self.summary
+                        .as_deref()
+                        .unwrap_or("已检查目录，任务 task-1 正在运行，需要继续查询。")
                 } else {
                     "done"
                 }),
@@ -461,6 +480,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fixture.requests.lock().unwrap().len(), summary_count + 2);
+    }
+
+    #[tokio::test]
+    async fn accepts_summary_above_target_when_it_fits_the_input_budget() {
+        let summary = format!("{}未完成：检查 task-1。", "进度记录。".repeat(650));
+        assert!(summary.len() > 8192);
+        let fixture = Arc::new(Fixture {
+            summary: Some(summary.clone()),
+            ..Default::default()
+        });
+        let model = ContextModel::new(fixture.clone(), 24_000);
+
+        let (prepared, usage) = model.prepare(request(), true).await.unwrap();
+
+        assert_eq!(
+            model.persisted_summary().await.as_deref(),
+            Some(summary.as_str())
+        );
+        assert!(request_cost(&prepared).unwrap() <= 24_000);
+        assert_eq!(
+            prepared.messages.first().unwrap().text_content(),
+            "preserve permissions"
+        );
+        assert_eq!(prepared.messages.last().unwrap().text_content(), "列出项目");
+        assert_eq!(usage.input_tokens, 10);
+        assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_summary_that_exceeds_the_available_input_budget() {
+        let fixture = Arc::new(Fixture {
+            summary: Some("进度记录。".repeat(950)),
+            ..Default::default()
+        });
+        let model = ContextModel::new(fixture.clone(), 24_000);
+
+        let error = model.prepare(request(), true).await.unwrap_err();
+
+        assert!(error.message.contains("摘要超过可用输入预算"));
+        assert!(model.persisted_summary().await.is_none());
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request_cost(request).unwrap() <= 24_000)
+        );
     }
 
     #[tokio::test]

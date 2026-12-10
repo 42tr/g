@@ -72,7 +72,7 @@ tokio = { version = "1", features = ["macros", "rt"] }
 
 ```toml
 [dependencies]
-glow-agent = "0.3.6"
+glow-agent = "0.3.7"
 ```
 
 本仓库包含 `glow-agent` 运行时和 `glow-agent-macros` 过程宏两个包。
@@ -84,7 +84,7 @@ glow-agent = "0.3.6"
 
 ```toml
 [dependencies]
-g = { package = "glow-agent", version = "0.3.6" }
+g = { package = "glow-agent", version = "0.3.7" }
 ```
 
 Git 依赖或本地 `path` 依赖同样可以保留 `g` 别名，但也需要指定
@@ -297,7 +297,7 @@ cargo clippy --workspace --all-targets
 ## 发布
 
 运行时与宏包独立维护版本，运行时通过精确版本依赖配套宏包。此次仅发布
-`glow-agent` 0.3.6，继续使用已发布的 `glow-agent-macros` 0.1.0。发布前运行测试：
+`glow-agent` 0.3.7，继续使用已发布的 `glow-agent-macros` 0.1.0。发布前运行测试：
 
 ```bash
 cargo fmt --all --check
